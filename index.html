@@ -1111,10 +1111,29 @@ async function assignEmails(participantId) {
     }
   }
 
-  // If a race condition left us short, try to top up from the remaining pool.
-  if (claimed.length < EMAILS_PER_PARTICIPANT) {
-    const remaining = openEmails.map(e => e.id).filter(id => !claimed.includes(id));
-    for (const emailId of remaining) {
+  // If a race condition left us short, top up -- but RE-FETCH live state each
+  // pass rather than reusing the `openEmails` snapshot taken at the top of
+  // this function. That snapshot is already stale by the time we get here
+  // (our own claims above changed counts, and concurrent participants may
+  // have too), and retrying against it can make every remaining candidate
+  // fail for real, leaving this participant permanently short with no
+  // further attempt -- confirmed in the wild during round 4 (EMAIL_051
+  // ended up with only 2/3 raters because the last participant's top-up
+  // exhausted a stale list instead of seeing what was actually still open).
+  let topUpAttempts = 0;
+  while (claimed.length < EMAILS_PER_PARTICIPANT && topUpAttempts < 3) {
+    topUpAttempts++;
+    const freshSnap = await getDocs(collection(db, "emails"));
+    const freshOpen = [];
+    freshSnap.forEach(d => {
+      const data = d.data();
+      if ((data.assigned_count || 0) < PARTICIPANTS_PER_EMAIL && !claimed.includes(d.id)) {
+        freshOpen.push(d.id);
+      }
+    });
+    if (freshOpen.length === 0) break; // genuinely nothing left, not just a stale read
+
+    for (const emailId of freshOpen) {
       if (claimed.length >= EMAILS_PER_PARTICIPANT) break;
       try {
         await runTransaction(db, async (tx) => {
@@ -1131,7 +1150,7 @@ async function assignEmails(participantId) {
           });
         });
         claimed.push(emailId);
-      } catch (e) { /* keep trying others */ }
+      } catch (e) { /* raced again this pass -- next loop re-fetches fresh */ }
     }
   }
 
